@@ -1,0 +1,10 @@
+# Chengalpatu devices for deploy_site.sh (run from ONE device of this site's LAN)
+# Fill in the real user@ip of every device. Lines starting with # are ignored.
+# Do NOT list the device you run deploy_site.sh on (it is skipped anyway).
+# user@ip                SITE_NAME            MOUNT_POINT            [MONITOR_FOLDER]
+
+# ---- Portal
+admin-pc@192.168.1.24   Portal-Chengalpatu   /home/admin-pc/HDD
+
+# ---- Edge devices (known so far - add the rest)
+vidatt@192.168.1.2       Chengalpatu          /

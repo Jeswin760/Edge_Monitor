@@ -1,0 +1,12 @@
+.env
+token.json
+oauth_client.json
+credentials.json
+*.log
+.disk-*.lock
+.stored-*
+.token.json.*.tmp
+__pycache__/
+venv/
+install_disk.sh
+setup_*.sh

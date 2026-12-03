@@ -1,0 +1,8 @@
+# Every portal and edge device (crontab -e). deploy_site.sh writes these for you.
+# DIR = the device's ~/auto-scripting folder.
+0 9   * * * cd DIR && venv/bin/python -u disk.py --slot 09:00 >> cron.log 2>&1
+25 12 * * * cd DIR && venv/bin/python -u disk.py --slot 12:25 >> cron.log 2>&1
+0 17  * * * cd DIR && venv/bin/python -u disk.py --slot 17:00 >> cron.log 2>&1
+# store a missed slot when the device comes back (switched off / no network)
+10,40 9-23 * * * cd DIR && venv/bin/python -u disk.py --catch-up >> cron.log 2>&1
+@reboot sleep 180 && cd DIR && venv/bin/python -u disk.py --catch-up >> cron.log 2>&1

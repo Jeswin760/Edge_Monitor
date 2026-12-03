@@ -1,0 +1,11 @@
+# Erode devices for deploy_site.sh (run from ONE device of this site's LAN)
+# Fill in the real user@ip of every device. Lines starting with # are ignored.
+# Do NOT list the device you run deploy_site.sh on (it is skipped anyway).
+# user@ip                SITE_NAME            MOUNT_POINT            [MONITOR_FOLDER]
+
+# ---- Portal
+erd-anpr@192.168.1.2   Portal-Erode   /home/erd-anpr/HDD
+
+# ---- Edge devices (known so far - add the rest)
+vidatt@192.168.1.188     Erode                /
+vidatt@192.168.1.30      Erode                /

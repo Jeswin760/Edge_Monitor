@@ -1,0 +1,1023 @@
+#!/usr/bin/env python3
+"""
+Ubuntu disk monitor - Google Sheets only (no SQLite/local monitoring history).
+
+Initial version checks the machine on which this script runs.
+Remote SSH collection for the 80-90 edge devices is a separate integration step.
+"""
+
+import argparse
+import fcntl
+import math
+import os
+import random
+import re
+import shutil
+import smtplib
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime
+from email.message import EmailMessage
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import gspread
+import requests
+from dotenv import load_dotenv
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+
+
+# ---------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+
+IST = ZoneInfo("Asia/Kolkata")
+
+SPREADSHEET_ID = os.getenv(
+    "SPREADSHEET_ID", "1MUcEJU9bHwAWo0l1_h04ixlwLGphMOlAipzI51kcPXo"
+)
+# Tab holding the fixed device list (columns A-E) in the order to show.
+# Each day's tab is a copy of it; devices fill only their slot columns.
+TEMPLATE_SHEET = os.getenv("TEMPLATE_SHEET", "Template")
+SITE_NAME = os.getenv("SITE_NAME", "krishnagiri")
+OAUTH_CLIENT_FILE = BASE_DIR / "oauth_client.json"
+TOKEN_FILE = BASE_DIR / "token.json"
+SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
+
+MOUNT_POINT = os.getenv("MOUNT_POINT", "/")
+MONITOR_FOLDER = os.getenv(
+    "MONITOR_FOLDER",
+    "/home/vidatt/Desktop/New_Edge/"
+)
+
+WARNING_THRESHOLD = 70.0
+CRITICAL_THRESHOLD = 75.0
+
+# Google Sheets quota (429) and temporary server errors are retried.
+# Waits are 30s, 60s, 120s, 120s (about 5.5 minutes in total).
+SHEETS_MAX_ATTEMPTS = 5
+SHEETS_RETRY_WAIT = 30
+SHEETS_RETRY_WAIT_MAX = 120
+SHEETS_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+# Random wait (seconds) before the first Sheets request, so devices that
+# start in the same minute do not all hit Google at the same second.
+SHEETS_START_JITTER = int(os.getenv("SHEETS_START_JITTER", "300"))
+
+SLOTS = {
+    "09:00": 5,   # F:L (zero-based row index 5)
+    "12:25": 12,  # M:S
+    "17:00": 19,  # T:Z
+}
+
+HEADERS = [
+    "site_name",
+    "Hostname",
+    "IP Address",
+    "Folder Path",
+    "Mount Point",
+
+    "09:00 Check Time",
+    "09:00 Total GB",
+    "09:00 Used GB",
+    "09:00 Available GB",
+    "09:00 Usage %",
+    "09:00 Disk Status",
+    "09:00 Device Status",
+
+    "12:25 Check Time",
+    "12:25 Total GB",
+    "12:25 Used GB",
+    "12:25 Available GB",
+    "12:25 Usage %",
+    "12:25 Disk Status",
+    "12:25 Device Status",
+
+    "17:00 Check Time",
+    "17:00 Total GB",
+    "17:00 Used GB",
+    "17:00 Available GB",
+    "17:00 Usage %",
+    "17:00 Disk Status",
+    "17:00 Device Status",
+]
+
+# Email settings are read from .env. Never put SMTP passwords in this file.
+SMTP_SERVER = os.getenv("SMTP_SERVER", "smtp.gmail.com")
+SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+SMTP_USERNAME = os.getenv("SMTP_USERNAME")
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
+EMAIL_FROM = os.getenv("EMAIL_FROM") or SMTP_USERNAME
+EMAIL_TO = [
+    item.strip()
+    for item in os.getenv("EMAIL_TO", "").split(",")
+    if item.strip()
+]
+
+
+# ---------------------------------------------------------------------
+# Time and device information
+# ---------------------------------------------------------------------
+
+def now_ist():
+    return datetime.now(IST)
+
+
+def log(*parts, file=None, flush=True):
+    """Print one log line prefixed with the IST time (goes to cron.log)."""
+    stamp = now_ist().strftime("%d-%m-%Y %H:%M:%S")
+    print(f"[{stamp}]", *parts, file=file or sys.stdout, flush=True)
+
+
+def mount_tag():
+    """File-name safe name of the monitored mount, e.g. home_royal_HDD."""
+    return re.sub(r"[^A-Za-z0-9]+", "_", MOUNT_POINT).strip("_") or "root"
+
+
+# A tiny marker of which slots this device/disk already stored today, so
+# --catch-up does not ask Google every 30 minutes. Not monitoring history:
+# it only holds today's slot names.
+def _stored_file():
+    return BASE_DIR / f".stored-{mount_tag()}"
+
+
+def slot_already_stored(slot):
+    today = now_ist().strftime("%d-%m-%Y")
+    try:
+        lines = _stored_file().read_text().split("\n")
+    except OSError:
+        return False
+    return f"{today} {slot}" in lines
+
+
+def remember_slot_stored(slot):
+    today = now_ist().strftime("%d-%m-%Y")
+    try:
+        lines = [l for l in _stored_file().read_text().split("\n")
+                 if l.startswith(today)]
+    except OSError:
+        lines = []
+    if f"{today} {slot}" not in lines:
+        lines.append(f"{today} {slot}")
+    _stored_file().write_text("\n".join(lines) + "\n")
+
+
+def current_slot():
+    """Latest slot whose time has passed today, or None before 09:00."""
+    now = now_ist().strftime("%H:%M")
+    passed = [slot for slot in SLOTS if slot <= now]
+    return passed[-1] if passed else None
+
+
+def acquire_run_lock():
+    """
+    Allow only one disk.py run at a time on this machine. If cron and an
+    old systemd timer start it together, the second run exits instead of
+    writing to the sheet (or adding a row) a second time.
+    """
+    # One lock per mount point: a portal that monitors two disks
+    # (e.g. /home/royal/HDD and /home/royal/HDD_New) can run both at once.
+    handle = open(BASE_DIR / f".disk-{mount_tag()}.lock", "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("Another disk.py run is already in progress; exiting.")
+        sys.exit(0)
+    return handle  # keep a reference so the lock is held until exit
+
+
+def get_hostname():
+    return socket.gethostname()
+
+
+def get_ip_address():
+    """Find the primary outbound interface IP without sending application data."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 80))  # TEST-NET address; UDP connect sends no packet
+            return sock.getsockname()[0]
+    except OSError:
+        try:
+            output = subprocess.check_output(
+                ["hostname", "-I"], text=True, timeout=5
+            ).strip()
+            return output.split()[0] if output else "Unavailable"
+        except Exception:
+            return "Unavailable"
+
+
+def get_device_metadata():
+    return {
+        "hostname": get_hostname(),
+        "ip_address": get_ip_address(),
+        "folder": MONITOR_FOLDER,
+        "mount_point": MOUNT_POINT,
+    }
+
+
+# ---------------------------------------------------------------------
+# Disk collection and status
+# ---------------------------------------------------------------------
+
+def get_disk_usage():
+    # A portal HDD that is not mounted would silently report the system
+    # disk's numbers (the empty mount folder lives on /). Refuse instead:
+    # the slot then stays empty and --mark-offline flags the device.
+    if MOUNT_POINT != "/" and not os.path.ismount(MOUNT_POINT):
+        raise RuntimeError(f"Disk is not mounted: {MOUNT_POINT}")
+
+    disk = shutil.disk_usage(MOUNT_POINT)
+
+    total = disk.total
+    used = disk.used
+    available = disk.free
+
+    # df-style percentage, rounded up to a whole percentage.
+    usage_percent = (
+        math.ceil((used / (used + available)) * 100)
+        if (used + available)
+        else 0
+    )
+
+    return {
+        **get_device_metadata(),
+        "check_time": now_ist().strftime("%d-%m-%Y %H:%M:%S IST"),
+        "total_gb": round(total / (1024 ** 3), 2),
+        "used_gb": round(used / (1024 ** 3), 2),
+        "available_gb": round(available / (1024 ** 3), 2),
+        "usage_percent": usage_percent,
+    }
+
+
+def determine_status(usage_percent):
+    if usage_percent >= CRITICAL_THRESHOLD:
+        return "CRITICAL"
+    if usage_percent >= WARNING_THRESHOLD:
+        return "WARNING"
+    return "NORMAL"
+
+
+# ---------------------------------------------------------------------
+# Google Sheets authentication and worksheet
+# ---------------------------------------------------------------------
+
+def with_sheets_retry(action, description):
+    """
+    Run a Google Sheets action, retrying on quota (429) and temporary
+    server errors. The action must be safe to repeat from the start.
+    """
+    wait = SHEETS_RETRY_WAIT
+
+    for attempt in range(1, SHEETS_MAX_ATTEMPTS + 1):
+        try:
+            return action()
+        except gspread.exceptions.APIError as exc:
+            status_code = getattr(
+                getattr(exc, "response", None), "status_code", None
+            )
+            if (
+                status_code not in SHEETS_RETRYABLE_STATUS
+                or attempt == SHEETS_MAX_ATTEMPTS
+            ):
+                raise
+
+            # Random extra wait so devices do not all retry at the same moment.
+            delay = wait + random.randint(0, wait // 2)
+            log(
+                f"Google Sheets {description} failed with HTTP {status_code}; "
+                f"retrying in {delay}s "
+                f"(attempt {attempt}/{SHEETS_MAX_ATTEMPTS})"
+            )
+            time.sleep(delay)
+            wait = min(wait * 2, SHEETS_RETRY_WAIT_MAX)
+        except requests.exceptions.RequestException as exc:
+            # Network errors/timeouts, and server errors whose reply is not
+            # JSON (seen as JSONDecodeError under load). Safe to retry.
+            if attempt == SHEETS_MAX_ATTEMPTS:
+                raise
+            delay = wait + random.randint(0, wait // 2)
+            log(
+                f"Google Sheets {description} failed "
+                f"({type(exc).__name__}); retrying in {delay}s "
+                f"(attempt {attempt}/{SHEETS_MAX_ATTEMPTS})"
+            )
+            time.sleep(delay)
+            wait = min(wait * 2, SHEETS_RETRY_WAIT_MAX)
+
+
+def get_google_client():
+    if not OAUTH_CLIENT_FILE.exists():
+        raise FileNotFoundError(
+            f"OAuth client file not found: {OAUTH_CLIENT_FILE}"
+        )
+
+    credentials = None
+
+    if TOKEN_FILE.exists():
+        credentials = Credentials.from_authorized_user_file(
+            str(TOKEN_FILE), SCOPES
+        )
+
+    if credentials and credentials.expired and credentials.refresh_token:
+        credentials.refresh(Request())
+
+    if not credentials or not credentials.valid:
+        flow = InstalledAppFlow.from_client_secrets_file(
+            str(OAUTH_CLIENT_FILE), SCOPES
+        )
+        credentials = flow.run_local_server(
+            host="127.0.0.1",
+            port=0,
+            open_browser=True,
+            success_message=(
+                "Google authentication successful. "
+                "You can close this browser window."
+            ),
+        )
+
+    # token.json is an authentication credential, not monitoring history.
+    # Write it only when it changed, and atomically (temp file + rename), so
+    # a power cut or a killed run can never leave an empty/broken token.json.
+    token_json = credentials.to_json()
+    try:
+        current = TOKEN_FILE.read_text(encoding="utf-8")
+    except OSError:
+        current = None
+    if token_json != current:
+        temp_file = TOKEN_FILE.with_name(f".{TOKEN_FILE.name}.{os.getpid()}.tmp")
+        temp_file.write_text(token_json, encoding="utf-8")
+        os.replace(temp_file, TOKEN_FILE)
+    return gspread.authorize(credentials)
+
+
+def write_headers(worksheet):
+    worksheet.update(
+        range_name="A1:Z1",
+        values=[HEADERS],
+        value_input_option="RAW"
+    )
+
+
+# Red background for CRITICAL usage (75% or above). Applied as a Google
+# Sheets conditional-format rule, so the Sheet colours the cells itself and
+# devices need no extra API requests. Copied with the Template every day.
+CRITICAL_RED = {"red": 0.96, "green": 0.42, "blue": 0.42}
+CRITICAL_MARK = "disk-critical"   # used to recognise our own rules
+
+
+# Header row colours: one colour per column group, white bold text.
+HEADER_GROUPS = [
+    (0, 5, {"red": 0.20, "green": 0.27, "blue": 0.36}),    # A-E  device info: slate
+    (5, 12, {"red": 0.16, "green": 0.38, "blue": 0.67}),   # F-L  09:00: blue
+    (12, 19, {"red": 0.18, "green": 0.49, "blue": 0.20}),  # M-S  12:25: green
+    (19, 26, {"red": 0.80, "green": 0.40, "blue": 0.07}),  # T-Z  17:00: orange
+]
+
+
+def header_format_requests(sheet_id):
+    """Colour the header row by group, freeze it and columns A-B."""
+    requests = []
+    for start, end, colour in HEADER_GROUPS:
+        requests.append({"repeatCell": {
+            "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1,
+                      "startColumnIndex": start, "endColumnIndex": end},
+            "cell": {"userEnteredFormat": {
+                "backgroundColor": colour,
+                "horizontalAlignment": "CENTER",
+                "verticalAlignment": "MIDDLE",
+                "wrapStrategy": "WRAP",
+                "textFormat": {
+                    "bold": True,
+                    "foregroundColor": {"red": 1, "green": 1, "blue": 1},
+                },
+                "borders": {
+                    side: {"style": "SOLID",
+                           "color": {"red": 1, "green": 1, "blue": 1}}
+                    for side in ("left", "right")
+                },
+            }},
+            "fields": ("userEnteredFormat(backgroundColor,horizontalAlignment,"
+                       "verticalAlignment,wrapStrategy,textFormat,borders)"),
+        }})
+    requests.append({"updateDimensionProperties": {
+        "range": {"sheetId": sheet_id, "dimension": "ROWS",
+                  "startIndex": 0, "endIndex": 1},
+        "properties": {"pixelSize": 42},
+        "fields": "pixelSize",
+    }})
+    requests.append({"updateSheetProperties": {
+        "properties": {"sheetId": sheet_id, "gridProperties": {
+            "frozenRowCount": 1, "frozenColumnCount": 2}},
+        "fields": "gridProperties(frozenRowCount,frozenColumnCount)",
+    }})
+    return requests
+
+
+def format_header(spreadsheet, sheet_id):
+    spreadsheet.batch_update({"requests": header_format_requests(sheet_id)})
+
+
+def add_critical_colour_rules(spreadsheet, sheet_id):
+    """
+    For each slot, colour "Usage %" and "Disk Status" red when that slot's
+    usage is 75% or more. Does nothing if the rules are already there.
+    """
+    metadata = spreadsheet.fetch_sheet_metadata(params={
+        "fields": "sheets(properties(sheetId),conditionalFormats)"
+    })
+    for sheet in metadata.get("sheets", []):
+        if sheet["properties"]["sheetId"] != sheet_id:
+            continue
+        for rule in sheet.get("conditionalFormats", []):
+            values = (rule.get("booleanRule", {}).get("condition", {})
+                      .get("values", []))
+            if any(CRITICAL_MARK in v.get("userEnteredValue", "")
+                   for v in values):
+                return False  # already added
+
+    requests = []
+    for slot, start in SLOTS.items():
+        usage_col = start + 4                      # e.g. J for 09:00
+        letter = gspread.utils.rowcol_to_a1(1, usage_col + 1)[:-1]
+        formula = (f'=AND(ISNUMBER(${letter}2), ${letter}2>={CRITICAL_THRESHOLD:g},'
+                   f' N("{CRITICAL_MARK}")=0)')
+        requests.append({"addConditionalFormatRule": {"index": 0, "rule": {
+            "ranges": [{
+                "sheetId": sheet_id,
+                "startRowIndex": 1,                 # below the header
+                "startColumnIndex": usage_col,      # Usage %
+                "endColumnIndex": usage_col + 2,    # .. Disk Status
+            }],
+            "booleanRule": {
+                "condition": {"type": "CUSTOM_FORMULA",
+                              "values": [{"userEnteredValue": formula}]},
+                "format": {"backgroundColor": CRITICAL_RED,
+                           "textFormat": {"bold": True}},
+            },
+        }}})
+    spreadsheet.batch_update({"requests": requests})
+    return True
+
+
+def _find_sheet(metadata, title):
+    for sheet in metadata.get("sheets", []):
+        if sheet["properties"]["title"] == title:
+            return sheet["properties"]
+    return None
+
+
+def get_daily_worksheet():
+    """
+    Return today's worksheet and all of its rows.
+
+    Today's tab is a copy of the "Template" tab (fixed device rows in a
+    fixed order). If there is no Template tab, an empty tab is created.
+    """
+    client = get_google_client()
+    spreadsheet = client.open_by_key(SPREADSHEET_ID)
+    sheet_name = now_ist().strftime("%d-%m-%Y")
+
+    metadata = spreadsheet.fetch_sheet_metadata()
+    properties = _find_sheet(metadata, sheet_name)
+
+    if properties:
+        worksheet = gspread.Worksheet(
+            spreadsheet, properties, spreadsheet.id, spreadsheet.client
+        )
+        log(f"Using existing worksheet: {sheet_name}")
+    else:
+        # Every device asks Google for the SAME fixed sheet ID for a given
+        # day (e.g. 20261112). Only the first request can succeed; all the
+        # others are rejected, so Google never makes "_conflict" copies.
+        sheet_id = int(now_ist().strftime("%Y%m%d"))
+        template = _find_sheet(metadata, TEMPLATE_SHEET)
+        position = len(metadata.get("sheets", []))
+
+        if template:
+            request = {"duplicateSheet": {
+                "sourceSheetId": template["sheetId"],
+                "newSheetId": sheet_id,
+                "newSheetName": sheet_name,
+                "insertSheetIndex": position,
+            }}
+        else:
+            request = {"addSheet": {"properties": {
+                "sheetId": sheet_id,
+                "title": sheet_name,
+                "index": position,
+                "gridProperties": {
+                    "rowCount": 1000,
+                    "columnCount": len(HEADERS),
+                },
+            }}}
+
+        try:
+            reply = spreadsheet.batch_update({"requests": [request]})
+            reply = reply["replies"][0]
+            created = (reply.get("duplicateSheet") or reply["addSheet"])
+            worksheet = gspread.Worksheet(
+                spreadsheet, created["properties"],
+                spreadsheet.id, spreadsheet.client,
+            )
+
+            # Safety net: if Google still renamed our sheet, remove it.
+            if worksheet.title != sheet_name:
+                log(f"Removing duplicate worksheet: {worksheet.title}")
+                spreadsheet.del_worksheet(worksheet)
+                worksheet = spreadsheet.worksheet(sheet_name)
+            else:
+                source = f" from '{TEMPLATE_SHEET}'" if template else ""
+                log(f"Created worksheet: {sheet_name}{source}")
+                if not template:
+                    write_headers(worksheet)
+                format_header(spreadsheet, worksheet.id)
+                if add_critical_colour_rules(spreadsheet, worksheet.id):
+                    log("Added red colour rule for CRITICAL usage.")
+
+        except gspread.exceptions.APIError as exc:
+            if exc.response.status_code != 400:
+                raise  # 429/5xx: let with_sheets_retry handle it
+            # Another device created today's sheet first. Use that one.
+            try:
+                worksheet = spreadsheet.worksheet(sheet_name)
+            except gspread.WorksheetNotFound:
+                raise exc
+            log(f"Worksheet already exists. Using: {sheet_name}")
+
+    rows = worksheet.get_all_values()
+
+    # New empty tab, or a previous attempt failed before writing headers.
+    if not rows or not any(rows[0]):
+        write_headers(worksheet)
+        return worksheet, [list(HEADERS)] + rows[1:]
+
+    if rows[0][:len(HEADERS)] != HEADERS:
+        raise RuntimeError(
+            f"Header mismatch in worksheet: {worksheet.title}"
+        )
+
+    return worksheet, rows
+
+
+# ---------------------------------------------------------------------
+# Google Sheets: one fixed row per device, update only one time slot
+# ---------------------------------------------------------------------
+
+def find_device_row(rows, device):
+    """
+    Return the sheet row number of this device, or None if it has no row.
+
+    A row matches on Hostname (B) + Mount Point (E), plus IP (C) or site (A).
+    The mount point is included because one machine can monitor two disks
+    (e.g. ANPR: /home/royal/HDD and /home/royal/HDD_New). IP alone is not
+    used because different sites reuse the same LAN addresses.
+    """
+    ip_address = device["ip_address"].strip()
+    if not ip_address or ip_address == "Unavailable":
+        raise RuntimeError("Could not determine this device's IP address.")
+
+    hostname = device["hostname"].strip()
+    mount = device["mount_point"].strip()
+    site = SITE_NAME.strip().lower()
+
+    candidates = []
+    for row_number, row in enumerate(rows[1:], start=2):
+        row = [str(cell).strip() for cell in row] + [""] * 5
+        if row[1] != hostname or row[4] != mount:
+            continue
+        same_ip = row[2] == ip_address
+        same_site = row[0].lower() == site
+        if same_ip or same_site:
+            candidates.append((same_ip and same_site, row_number))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: not item[0])  # exact matches first
+    return candidates[0][1]
+
+
+def upsert_slot(worksheet, rows, slot, device, online=True, disk=None, status=""):
+    """
+    Write only this slot's 7 cells (e.g. F:L for 09:00) in the device's row.
+    Columns A-E (site, hostname, IP, folder, mount) are never changed, so
+    the fixed layout from the Template tab stays as it is.
+    """
+    if slot not in SLOTS:
+        raise ValueError(f"Invalid slot '{slot}'. Choose one of {list(SLOTS)}.")
+
+    if online and disk:
+        slot_values = [
+            disk["check_time"],
+            disk["total_gb"],
+            disk["used_gb"],
+            disk["available_gb"],
+            disk["usage_percent"],
+            status,
+            "ONLINE",
+        ]
+    else:
+        # OFFLINE: disk fields are blank; device status is OFFLINE.
+        slot_values = [
+            now_ist().strftime("%d-%m-%Y %H:%M:%S IST"),
+            "", "", "", "", "",
+            "OFFLINE",
+        ]
+
+    start = SLOTS[slot]
+    row_number = find_device_row(rows, device)
+
+    if row_number:
+        first = gspread.utils.rowcol_to_a1(row_number, start + 1)
+        last = gspread.utils.rowcol_to_a1(row_number, start + 7)
+        worksheet.update(
+            range_name=f"{first}:{last}",
+            values=[slot_values],
+            value_input_option="USER_ENTERED",
+        )
+        return row_number
+
+    # Device is not in the Template yet: add it at the bottom. Append lets
+    # Google give every such device its own row, even at the same second.
+    log("Device not found in the sheet; adding it at the bottom. "
+          f"Add it to the '{TEMPLATE_SHEET}' tab to give it a fixed place.")
+    new_row = [""] * 26
+    new_row[0:5] = [
+        SITE_NAME,
+        device["hostname"],
+        device["ip_address"],
+        device["folder"],
+        device["mount_point"],
+    ]
+    new_row[start:start + 7] = slot_values
+    response = worksheet.append_row(
+        new_row,
+        value_input_option="USER_ENTERED",
+        insert_data_option="INSERT_ROWS",
+        table_range="A1:Z1",
+    )
+    updated_range = response.get("updates", {}).get("updatedRange", "")
+    match = re.search(r"![A-Z]+(\d+)", updated_range)
+    return int(match.group(1)) if match else updated_range
+
+
+# ---------------------------------------------------------------------
+# Email
+# ---------------------------------------------------------------------
+
+def send_email(subject, body):
+    if not EMAIL_TO:
+        log("Email skipped: EMAIL_TO is empty in .env")
+        return False
+
+    required = {
+        "SMTP_USERNAME": SMTP_USERNAME,
+        "SMTP_PASSWORD": SMTP_PASSWORD,
+        "EMAIL_FROM": EMAIL_FROM,
+    }
+    missing = [key for key, value in required.items() if not value]
+    if missing:
+        log("Email skipped; missing .env values: " + ", ".join(missing))
+        return False
+
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = EMAIL_FROM
+    message["To"] = ", ".join(EMAIL_TO)
+    message.set_content(body)
+
+    try:
+        with smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=30) as server:
+            server.starttls()
+            server.login(SMTP_USERNAME, SMTP_PASSWORD)
+            server.send_message(message)
+        log("Email sent successfully.")
+        return True
+    except Exception as exc:
+        log(f"Email sending failed: {exc}")
+        return False
+
+
+def send_check_email(disk, status, slot):
+    subject = (
+        f"[DISK {status}] {disk['hostname']} "
+        f"- {disk['usage_percent']}% - {slot}"
+    )
+    body = f"""Ubuntu Disk Monitoring Check
+
+Hostname       : {disk['hostname']}
+IP Address     : {disk['ip_address']}
+Folder Path    : {disk['folder']}
+Mount Point    : {disk['mount_point']}
+Scheduled Slot : {slot}
+Check Time     : {disk['check_time']}
+
+Total          : {disk['total_gb']:.2f} GB
+Used           : {disk['used_gb']:.2f} GB
+Available      : {disk['available_gb']:.2f} GB
+Usage          : {disk['usage_percent']}%
+Disk Status    : {status}
+Device Status  : ONLINE
+
+Thresholds:
+NORMAL         : below 70%
+WARNING        : 70% to below 75%
+CRITICAL       : 75% or above
+
+This is an automated monitoring email.
+"""
+    return send_email(subject, body)
+
+
+def send_daily_report(rows):
+    # Skip site title rows and blank gap rows (they have no hostname).
+    rows = [rows[0]] + [r for r in rows[1:] if len(r) > 1 and r[1].strip()]
+    if len(rows) <= 1:
+        log("Daily report skipped: no device rows found.")
+        return False
+
+    today = now_ist().strftime("%d-%m-%Y")
+    lines = [
+        f"Daily Ubuntu Disk Monitoring Report - {today}",
+        "",
+        f"Devices recorded: {len(rows) - 1}",
+        "",
+    ]
+
+    # Summarize the latest populated slot for each device.
+    counts = {"NORMAL": 0, "WARNING": 0, "CRITICAL": 0, "OFFLINE": 0, "NO DATA": 0}
+
+    for row in rows[1:]:
+        row += [""] * (26 - len(row))
+        latest = None
+        for start in (19, 12, 5):
+            if row[start] or row[start + 6]:
+                latest = row[start:start + 7]
+                break
+
+        if not latest:
+            counts["NO DATA"] += 1
+            continue
+
+        device_status = latest[6]
+        disk_status = latest[5]
+        if device_status == "OFFLINE":
+            counts["OFFLINE"] += 1
+        elif disk_status in counts:
+            counts[disk_status] += 1
+        else:
+            counts["NO DATA"] += 1
+
+        lines.append(
+            f"{row[1]} ({row[2]}): "
+            f"{device_status or 'UNKNOWN'} / {disk_status or 'N/A'} / "
+            f"Usage {latest[4] or 'N/A'}%"
+        )
+
+    lines.extend([
+        "",
+        "Latest recorded status totals:",
+        *(f"{key}: {value}" for key, value in counts.items()),
+    ])
+
+    return send_email(
+        f"[DAILY DISK REPORT] {today}",
+        "\n".join(lines),
+    )
+
+
+def mark_offline(slot):
+    """
+    Run on ONE machine after a slot (e.g. 09:15). Every device row with no
+    data for this slot is marked OFFLINE with the check time; disk cells
+    stay blank and other slots are untouched. All rows are written in a
+    single batch request. Sends one email listing the offline devices.
+    """
+    worksheet, rows = get_daily_worksheet()
+    start = SLOTS[slot]
+    check_time = now_ist().strftime("%d-%m-%Y %H:%M:%S IST")
+    updates, offline = [], []
+
+    for row_number, row in enumerate(rows[1:], start=2):
+        row = list(row) + [""] * 26
+        if not row[1].strip():
+            continue  # site title row or blank gap row
+        if row[start].strip() or row[start + 6].strip():
+            continue  # this device already reported for this slot
+        first = gspread.utils.rowcol_to_a1(row_number, start + 1)
+        last = gspread.utils.rowcol_to_a1(row_number, start + 7)
+        updates.append({
+            "range": f"{first}:{last}",
+            "values": [[check_time, "", "", "", "", "", "OFFLINE"]],
+        })
+        offline.append(f"{row[0]} / {row[1]} ({row[2]}) {row[4]}")
+
+    if not updates:
+        log(f"All devices reported for slot {slot}. Nothing marked OFFLINE.")
+        return []
+
+    worksheet.batch_update(updates, value_input_option="USER_ENTERED")
+    log(f"Marked {len(offline)} device(s) OFFLINE for slot {slot}.")
+    for line in offline:
+        log(f"  OFFLINE: {line}")
+    return offline
+
+
+def send_offline_email(slot, offline):
+    if not offline:
+        return False
+    today = now_ist().strftime("%d-%m-%Y")
+    body = "\n".join([
+        f"These devices did not report for the {slot} IST check on {today}:",
+        "",
+        *offline,
+        "",
+        "They are marked OFFLINE in the Google Sheet for this slot.",
+        "This is an automated monitoring email.",
+    ])
+    return send_email(
+        f"[DISK OFFLINE] {len(offline)} device(s) - {slot} - {today}", body
+    )
+
+
+# ---------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Ubuntu disk monitor using Google Sheets only."
+    )
+    parser.add_argument(
+        "--slot",
+        choices=list(SLOTS),
+        help="Required scheduled slot: 09:00, 12:25, or 17:00",
+    )
+    parser.add_argument(
+        "--daily-report",
+        action="store_true",
+        help="Send a daily summary email from today's Google worksheet.",
+    )
+    parser.add_argument(
+        "--create-sheet",
+        action="store_true",
+        help=(
+            "Only create today's worksheet if missing. Run this from ONE "
+            "machine before 09:00 so devices never create it at the same time."
+        ),
+    )
+    parser.add_argument(
+        "--mark-offline",
+        choices=list(SLOTS),
+        metavar="SLOT",
+        help=(
+            "Run on ONE machine after a slot (e.g. 09:15 for 09:00): mark "
+            "devices with no data for that slot as OFFLINE and email the list."
+        ),
+    )
+    parser.add_argument(
+        "--format-sheet",
+        action="store_true",
+        help=(
+            "Colour the header row and add the red CRITICAL (75%%+) rule to "
+            "today's worksheet and the Template tab (safe to repeat)."
+        ),
+    )
+    parser.add_argument(
+        "--catch-up",
+        action="store_true",
+        help=(
+            "Run every 30 minutes and at boot: if this device missed the "
+            "latest slot (switched off, no network), store it now. Does "
+            "nothing when the slot is already stored."
+        ),
+    )
+    args = parser.parse_args()
+
+    if args.catch_up:
+        slot = current_slot()
+        if not slot or slot_already_stored(slot):
+            return  # nothing to do (quiet: runs every 30 minutes)
+        lock = acquire_run_lock()
+
+        # No local marker (e.g. first run after an update): check the Sheet
+        # once, so a slot that is already stored is not overwritten.
+        def already_in_sheet():
+            _, rows = get_daily_worksheet()
+            row_number = find_device_row(rows, get_device_metadata())
+            if not row_number:
+                return False
+            row = list(rows[row_number - 1]) + [""] * 26
+            start = SLOTS[slot]
+            return bool(row[start].strip()) and row[start + 6] != "OFFLINE"
+
+        # All devices start catch-up at the same minute: spread the check.
+        time.sleep(random.randint(0, min(120, SHEETS_START_JITTER)))
+        if with_sheets_retry(already_in_sheet, "catch-up check"):
+            remember_slot_stored(slot)
+            return
+        log(f"CATCH-UP: slot {slot} was missed on this device; storing it now.")
+        args.slot = slot
+
+    if args.format_sheet:
+        def format_sheets():
+            worksheet, _ = get_daily_worksheet()
+            spreadsheet = worksheet.spreadsheet
+            targets = [worksheet]
+            try:
+                targets.append(spreadsheet.worksheet(TEMPLATE_SHEET))
+            except gspread.WorksheetNotFound:
+                pass
+            for target in targets:
+                format_header(spreadsheet, target.id)
+                log(f"{target.title}: header colours applied")
+                added = add_critical_colour_rules(spreadsheet, target.id)
+                log(f"{target.title}: "
+                    f"{'red CRITICAL rule added' if added else 'rule already present'}")
+        with_sheets_retry(format_sheets, "format")
+        return
+
+    if args.create_sheet:
+        lock = acquire_run_lock()
+        with_sheets_retry(get_daily_worksheet, "create")
+        return
+
+    if args.mark_offline:
+        lock = acquire_run_lock()
+        offline = with_sheets_retry(
+            lambda: mark_offline(args.mark_offline), "offline marking"
+        )
+        send_offline_email(args.mark_offline, offline)
+        return
+
+    if args.daily_report:
+        _, rows = with_sheets_retry(get_daily_worksheet, "read")
+        send_daily_report(rows)
+        return
+
+    if not args.slot:
+        parser.error("Pass --slot 09:00, --slot 12:25, or --slot 17:00")
+
+    if not args.catch_up:
+        lock = acquire_run_lock()
+
+    log("=" * 60)
+    log(f"DISK MONITORING - SLOT {args.slot} IST")
+    log("=" * 60)
+
+    # This initial version checks the central/local machine only.
+    disk = get_disk_usage()
+    status = determine_status(disk["usage_percent"])
+
+    log(f"Hostname       : {disk['hostname']}")
+    log(f"IP Address     : {disk['ip_address']}")
+    log(f"Folder Path    : {disk['folder']}")
+    log(f"Mount Point    : {disk['mount_point']}")
+    log(f"Check Time     : {disk['check_time']}")
+    log(f"Total GB       : {disk['total_gb']}")
+    log(f"Used GB        : {disk['used_gb']}")
+    log(f"Available GB   : {disk['available_gb']}")
+    log(f"Usage          : {disk['usage_percent']}%")
+    log(f"Disk Status    : {status}")
+    log("Device Status  : ONLINE")
+
+    def update_sheet():
+        worksheet, rows = get_daily_worksheet()
+        return upsert_slot(
+            worksheet=worksheet,
+            rows=rows,
+            slot=args.slot,
+            device=disk,
+            online=True,
+            disk=disk,
+            status=status,
+        )
+
+    if SHEETS_START_JITTER > 0:
+        delay = random.randint(0, SHEETS_START_JITTER)
+        log(f"Waiting {delay}s before updating Google Sheets...", flush=True)
+        time.sleep(delay)
+
+    row_number = with_sheets_retry(update_sheet, "update")
+    log(f"Google Sheets updated: row {row_number}")
+    remember_slot_stored(args.slot)
+
+    # Per-check email is sent for NORMAL, WARNING, and CRITICAL.
+    send_check_email(disk, status, args.slot)
+
+    log("Monitoring check completed.")
+    log("=" * 60)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        log(f"MONITORING FAILED: {exc}", file=sys.stderr)
+        sys.exit(1)

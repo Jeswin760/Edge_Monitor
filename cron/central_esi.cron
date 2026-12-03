@@ -1,0 +1,6 @@
+# ONE machine only (ESI). Add to device.cron on that machine.
+55 8  * * * cd DIR && venv/bin/python -u disk.py --create-sheet       >> cron.log 2>&1
+15 9  * * * cd DIR && venv/bin/python -u disk.py --mark-offline 09:00 >> cron.log 2>&1
+40 12 * * * cd DIR && venv/bin/python -u disk.py --mark-offline 12:25 >> cron.log 2>&1
+15 17 * * * cd DIR && venv/bin/python -u disk.py --mark-offline 17:00 >> cron.log 2>&1
+20 17 * * * cd DIR && venv/bin/python -u disk.py --daily-report        >> cron.log 2>&1

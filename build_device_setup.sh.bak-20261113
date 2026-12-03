@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# ---------------------------------------------------------------------
+# Build ONE setup file for a new (or old) device. Paste it on the device
+# with nano, run it once, then delete it (it contains token.json and the
+# SMTP settings).
+#
+#   ./build_device_setup.sh krishnagiri                         # edge
+#   ./build_device_setup.sh Erode
+#   ./build_device_setup.sh Portal-Tiruppur /home/USER/HDD /home/USER/HDD
+#
+# Args: SITE_NAME [MOUNT_POINT=/] [MONITOR_FOLDER=/home/vidatt/Desktop/New_Edge/]
+# Output: setup_<SITE_NAME>.sh in this folder (chmod 600, git-ignored).
+# ---------------------------------------------------------------------
+set -e
+cd "$(dirname "$0")"
+SITE=${1:?Usage: ./build_device_setup.sh SITE_NAME [MOUNT_POINT] [MONITOR_FOLDER]}
+MOUNT=${2:-/}
+FOLDER=${3:-/home/vidatt/Desktop/New_Edge/}
+for f in disk.py token.json oauth_client.json .env; do
+    [ -f "$f" ] || { echo "Missing $f in $(pwd)"; exit 1; }
+done
+MD5=$(md5sum disk.py | cut -c1-32)
+OUT="setup_${SITE}.sh"
+
+pack() { gzip -9c "$1" | base64 -w 76; }
+
+umask 077
+{
+cat <<EOF
+#!/usr/bin/env bash
+# Device setup for SITE_NAME=$SITE  MOUNT_POINT=$MOUNT
+# Run once:  bash setup.sh     then delete it:  rm setup.sh
+SITE='$SITE'
+MOUNT='$MOUNT'
+FOLDER='$FOLDER'
+EXPECT=$MD5
+EOF
+cat <<'EOF'
+set -e
+DIR="$HOME/auto-scripting"
+mkdir -p "$DIR" && cd "$DIR"
+[ -f disk.py ] && cp disk.py "disk.py.old-$(date +%Y%m%d-%H%M)"
+unpack() { base64 -d | gunzip > "$1"; }
+
+unpack disk.py <<'B64'
+EOF
+pack disk.py
+echo "B64"
+echo "unpack token.json <<'B64'"
+pack token.json
+echo "B64"
+echo "unpack oauth_client.json <<'B64'"
+pack oauth_client.json
+echo "B64"
+echo "if [ ! -f .env ]; then unpack .env <<'B64'"
+grep -vE '^(SITE_NAME|MOUNT_POINT|MONITOR_FOLDER)=' .env | gzip -9c | base64 -w 76
+echo "B64"
+echo "fi"
+cat <<'EOF'
+chmod 600 .env token.json
+
+set_key() {
+    if grep -q "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env
+    else echo "$1=$2" >> .env; fi
+}
+set_key SITE_NAME "$SITE"
+set_key MOUNT_POINT "$MOUNT"
+set_key MONITOR_FOLDER "$FOLDER"
+
+if [ ! -x venv/bin/python ]; then
+    echo "Creating Python venv (needs internet)..."
+    python3 -m venv venv || { echo "FAILED: run  sudo apt install python3-venv  then run this file again"; exit 1; }
+    venv/bin/pip install -q gspread python-dotenv google-auth google-auth-oauthlib requests
+fi
+
+( { crontab -l 2>/dev/null | grep -v 'disk.py'; } || true
+  echo "0 9   * * * cd $DIR && venv/bin/python -u disk.py --slot 09:00 >> cron.log 2>&1"
+  echo "25 12 * * * cd $DIR && venv/bin/python -u disk.py --slot 12:25 >> cron.log 2>&1"
+  echo "0 17  * * * cd $DIR && venv/bin/python -u disk.py --slot 17:00 >> cron.log 2>&1"
+  echo "10,40 9-23 * * * cd $DIR && venv/bin/python -u disk.py --catch-up >> cron.log 2>&1"
+  echo "@reboot sleep 180 && cd $DIR && venv/bin/python -u disk.py --catch-up >> cron.log 2>&1"
+) | crontab -
+
+echo
+echo "================ RESULT"
+GOT=$(md5sum disk.py | cut -c1-32)
+[ "$GOT" = "$EXPECT" ] && echo "disk.py   : OK ($GOT)" || echo "disk.py   : WRONG md5 $GOT (expected $EXPECT)"
+venv/bin/python -m py_compile disk.py && echo "compile   : OK"
+echo "cron      : $(crontab -l | grep -c disk.py) disk.py lines (expect 5)"
+echo "timezone  : $(timedatectl show -p Timezone --value 2>/dev/null)   (must be Asia/Kolkata)"
+echo "site      : $(grep '^SITE_NAME=' .env)   $(grep '^MOUNT_POINT=' .env)"
+echo "google    : $(SHEETS_START_JITTER=0 timeout 300 venv/bin/python disk.py --catch-up 2>&1 | grep -E 'updated|FAILED|CATCH' | tail -1)"
+echo "google    : (empty line above = slot already stored, also OK)"
+echo
+echo ">>> Send these 2 values for the Template tab:"
+echo "hostname  : $(hostname)"
+echo "ip        : $(hostname -I | awk '{print $1}')"
+echo
+echo "Now delete this setup file:  rm -f setup.sh"
+EOF
+} > "$OUT"
+chmod 600 "$OUT"
+echo "Created $OUT  ($(wc -l < "$OUT") lines) for SITE_NAME=$SITE MOUNT_POINT=$MOUNT"
+echo "On the device:  nano setup.sh  -> paste all of $OUT -> Ctrl+O, Enter, Ctrl+X -> bash setup.sh"

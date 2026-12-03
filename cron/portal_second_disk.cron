@@ -1,0 +1,7 @@
+# Portal with a SECOND disk (e.g. ANPR /home/royal/HDD_New): add these next to
+# device.cron. MOUNT_POINT=... overrides .env for these runs only.
+0 9   * * * cd DIR && MOUNT_POINT=/home/royal/HDD_New venv/bin/python -u disk.py --slot 09:00 >> cron.log 2>&1
+25 12 * * * cd DIR && MOUNT_POINT=/home/royal/HDD_New venv/bin/python -u disk.py --slot 12:25 >> cron.log 2>&1
+0 17  * * * cd DIR && MOUNT_POINT=/home/royal/HDD_New venv/bin/python -u disk.py --slot 17:00 >> cron.log 2>&1
+10,40 9-23 * * * cd DIR && MOUNT_POINT=/home/royal/HDD_New venv/bin/python -u disk.py --catch-up >> cron.log 2>&1
+@reboot sleep 180 && cd DIR && MOUNT_POINT=/home/royal/HDD_New venv/bin/python -u disk.py --catch-up >> cron.log 2>&1

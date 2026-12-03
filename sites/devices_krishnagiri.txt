@@ -1,0 +1,28 @@
+# Krishnagiri devices for deploy_site.sh (run from ESI, 192.168.1.10)
+# user@ip                 SITE_NAME            MOUNT_POINT            [MONITOR_FOLDER]
+
+# ---- Portal (2 disks)
+royal@192.168.1.2         Portal-krishnagiri   /home/royal/HDD
+royal@192.168.1.2         Portal-krishnagiri   /home/royal/HDD_New
+
+# ---- Edge devices (20)
+# vidatt@192.168.1.10     krishnagiri          /   <- ESI itself: deploy runs here, set up by hand
+vidatt@192.168.1.11       krishnagiri          /
+vidatt@192.168.1.12       krishnagiri          /
+vidatt@192.168.1.13       krishnagiri          /
+vidatt@192.168.1.16       krishnagiri          /
+vidatt@192.168.1.17       krishnagiri          /
+vidatt@192.168.1.18       krishnagiri          /
+vidatt@192.168.1.19       krishnagiri          /
+vidatt@192.168.1.20       krishnagiri          /
+vidatt@192.168.1.21       krishnagiri          /
+vidatt@192.168.1.22       krishnagiri          /
+vidatt@192.168.1.23       krishnagiri          /
+vidatt@192.168.1.24       krishnagiri          /
+vidatt@192.168.1.25       krishnagiri          /
+vidatt@192.168.1.26       krishnagiri          /
+vidatt@192.168.1.27       krishnagiri          /
+vidatt@192.168.1.29       krishnagiri          /
+vidatt@192.168.1.30       krishnagiri          /
+vidatt@192.168.3.11       krishnagiri          /
+vidatt@192.168.150.200    krishnagiri          /

@@ -1,0 +1,6 @@
+# Packages disk.py needs on a device (pip install -r requirements-device.txt)
+gspread==6.2.1
+google-auth
+google-auth-oauthlib
+python-dotenv
+requests
